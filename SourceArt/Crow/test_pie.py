@@ -14,9 +14,12 @@ try:
         crows = unreal.GameplayStatics.get_all_actors_of_class(world, crow_cls)
         player = unreal.GameplayStatics.get_player_pawn(world, 0)
         target = crows[0] if crows else None
-        if target and player and cmd in ("far", "near"):
+        if cmd == "watch":
+            target = [c for c in crows if c.get_actor_label().endswith("Agent")][0] if crows else None
+        if target and player and cmd in ("far", "near", "watch", "front", "behind"):
             c = target.get_actor_location()
-            off = unreal.Vector(1600, 0, 0) if cmd == "far" else unreal.Vector(220, 0, 0)
+            fwd = target.get_actor_forward_vector()
+            off = {"behind": unreal.Vector(-fwd.x * 220, -fwd.y * 220, 0), "front": unreal.Vector(fwd.x * 220, fwd.y * 220, 0), "far": unreal.Vector(1600, 0, 0), "near": unreal.Vector(220, 0, 0), "watch": unreal.Vector(700, 0, 0)}[cmd]
             dest = c + off + unreal.Vector(0, 0, 120)
             player.set_actor_location(dest, False, True)
             ctrl = player.get_controller()
@@ -26,19 +29,21 @@ try:
             out.append(f"moved player to {dest}")
         if cmd == "gong":
             gi = unreal.GameplayStatics.get_game_instance(world)
-            gi.call_method("Toggle Realms") if hasattr(gi, "call_method") else None
+            gi.call_method("Toggle Realms")
             out.append("toggled realm")
         for cr in crows:
             mode = cr.get_editor_property("Mode")
             ctrl = cr.get_controller()
             if ctrl:
                 try:
-                    out.append(f"   ctrl tick={ctrl.is_actor_tick_enabled()} alertR={ctrl.get_editor_property('AlertRadius')} crowvar={ctrl.get_editor_property('Crow')} lastRealm={ctrl.get_editor_property('LastRealm')}")
+                    bb = ctrl.get_editor_property("blackboard")
+                    tgt = bb.get_value_as_object("TargetActor") if bb else None
+                    out.append(f"   BB: ShouldFlee={bb.get_value_as_bool('ShouldFlee')} IsAlert={bb.get_value_as_bool('IsAlert')} Target={'player' if tgt else None} Perch={bb.get_value_as_vector('PerchLocation')}" if bb else "   no blackboard")
                 except Exception as e:
-                    out.append(f"   ctrl err {e}")
+                    out.append(f"   bb err {e}")
             out.append(f"   isAlert={cr.get_editor_property('IsAlert')} rot={cr.get_actor_rotation()}")
             out.append(f"{cr.get_actor_label() if hasattr(cr,'get_actor_label') else cr.get_name()}: mode={MODES.get(mode, mode)} "
-                       f"anim={cr.get_editor_property('AnimState')} loc={cr.get_actor_location()} ctrl={ctrl.get_class().get_name() if ctrl else None}")
+                       f"anim={cr.get_editor_property('AnimState')} scares={cr.get_editor_property('ScareCount')} loc={cr.get_actor_location()} ctrl={ctrl.get_class().get_name() if ctrl else None}")
         if player:
             out.append(f"player at {player.get_actor_location()}")
 except Exception as e:
