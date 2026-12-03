@@ -81,12 +81,7 @@ CROW_EVENTS = """
     (:0
       (if $IsAlert
         (CallFunction|FaceTowards :Target $LookTarget :DeltaSeconds DeltaSeconds :Speed 4.0))
-      (set! PeckTimer (- $PeckTimer DeltaSeconds))
-      (if (and (<= $PeckTimer 0.0) (== $AnimState 0))
-        (set! PeckTimer (Math|Random|RandomFloatinRange 4.0 9.0))
-        (if (not $IsAlert)
-          (CallFunction|SetAnim :Index 1)
-          (Utilities|Time|SetTimerbyFunctionName :Object self :FunctionName "ReturnToIdle" :Time 1.6 :bLooping false))))
+      )
     (:1
       (set! MoveAlpha (Math|Float|Min(Float) (+ $MoveAlpha (/ DeltaSeconds $MoveDuration)) 1.0))
       (bind a $MoveAlpha)
