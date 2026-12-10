@@ -1,0 +1,640 @@
+// Fill out your copyright notice in the Description page of Project Settings.
+
+#include "YureiMaze.h"
+#include "Algo/Reverse.h"
+#include "Components/AudioComponent.h"
+#include "Components/SphereComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Containers/Queue.h"
+#include "Engine/StaticMesh.h"
+#include "Sound/SoundBase.h"
+
+namespace
+{
+	// Columns 0..6 are the 7x4 maze; Column 7 is the 1x4 GOAL-to-EXIT corridor
+	constexpr int32 MazeCols = 7;
+	constexpr int32 MazeRows = 4;
+}
+
+AYureiMaze::AYureiMaze()
+{
+	PrimaryActorTick.bCanEverTick = true;
+	PrimaryActorTick.bStartWithTickEnabled = false;
+
+	MazeRoot = CreateDefaultSubobject<USceneComponent>(TEXT("MazeRoot"));
+	SetRootComponent(MazeRoot);
+
+	NoReturnWallAnchor = CreateDefaultSubobject<USceneComponent>(TEXT("NoReturnWallAnchor"));
+	NoReturnWallAnchor->SetupAttachment(MazeRoot);
+
+	NoReturnWallMesh = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("NoReturnWallMesh"));
+	NoReturnWallMesh->SetupAttachment(NoReturnWallAnchor);
+
+	ExitBlockingWallAnchor = CreateDefaultSubobject<USceneComponent>(TEXT("ExitBlockingWallAnchor"));
+	ExitBlockingWallAnchor->SetupAttachment(MazeRoot);
+
+	ExitBlockingWallMesh = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("ExitBlockingWallMesh"));
+	ExitBlockingWallMesh->SetupAttachment(ExitBlockingWallAnchor);
+}
+
+void AYureiMaze::ClearGeneratedMaze()
+{
+	for (UStaticMeshComponent* Comp : StaticWalls)
+	{
+		if (Comp)
+		{
+			Comp->DestroyComponent();
+		}
+	}
+	StaticWalls.Empty();
+
+	for (FMovingWallEntry& Entry : PathRevealWalls)
+	{
+		if (Entry.MeshComp)
+		{
+			Entry.MeshComp->DestroyComponent();
+		}
+	}
+	PathRevealWalls.Empty();
+
+	for (UAudioComponent* Audio : TurnAudioComponents)
+	{
+		if (Audio)
+		{
+			Audio->DestroyComponent();
+		}
+	}
+	TurnAudioComponents.Empty();
+
+	for (USphereComponent* Trigger : TurnTriggers)
+	{
+		if (Trigger)
+		{
+			Trigger->DestroyComponent();
+		}
+	}
+	TurnTriggers.Empty();
+	TriggerToRevealMap.Empty();
+}
+
+void AYureiMaze::OnConstruction(const FTransform& Transform)
+{
+	Super::OnConstruction(Transform);
+
+	ClearGeneratedMaze();
+	ResolveWallDimensions();
+
+	const FVector LocalXYOffset(
+		-(MeshBottomCenterOffset.X * ComputedWallScale.X),
+		-(MeshBottomCenterOffset.Y * ComputedWallScale.Y),
+		RaisedZ
+	);
+
+	// Auto-position NoReturnWall in the Row 1 gap between Maze (Col 6) and Corridor (Col 7)
+	if (NoReturnWallAnchor)
+	{
+		NoReturnWallAnchor->SetRelativeLocationAndRotation(
+			FVector(MazeCols * CellSize, 1.5f * CellSize, 0.0f),
+			FRotator(0.0f, 90.0f + BaseMeshYawOffset, 0.0f)
+		);
+	}
+	if (NoReturnWallMesh)
+	{
+		if (WallMesh)
+		{
+			NoReturnWallMesh->SetStaticMesh(WallMesh);
+		}
+		NoReturnWallMesh->SetRelativeScale3D(ComputedWallScale);
+		NoReturnWallMesh->SetRelativeLocation(LocalXYOffset);
+	}
+
+	// Auto-position ExitBlockingWall horizontally across the Corridor between Row 1 and Row 2
+	if (ExitBlockingWallAnchor)
+	{
+		ExitBlockingWallAnchor->SetRelativeLocationAndRotation(
+			FVector((MazeCols + 0.5f) * CellSize, 2.0f * CellSize, 0.0f),
+			FRotator(0.0f, BaseMeshYawOffset, 0.0f)
+		);
+	}
+	if (ExitBlockingWallMesh)
+	{
+		if (WallMesh)
+		{
+			ExitBlockingWallMesh->SetStaticMesh(WallMesh);
+		}
+		ExitBlockingWallMesh->SetRelativeScale3D(ComputedWallScale);
+		ExitBlockingWallMesh->SetRelativeLocation(LocalXYOffset);
+	}
+
+	if (bPreviewMazeInEditor)
+	{
+		BuildMazeFromPreset(FMath::Clamp(PresetIndex, 0, 2), false);
+	}
+}
+
+void AYureiMaze::ResolveWallDimensions()
+{
+	ComputedWallScale = FVector::OneVector;
+	BaseMeshYawOffset = 0.0f;
+	MeshBottomCenterOffset = FVector::ZeroVector;
+	RaisedZ = 0.0f;
+
+	if (!WallMesh)
+	{
+		return;
+	}
+
+	const FBox Bounds = WallMesh->GetBoundingBox();
+	const FVector BoundsSize = Bounds.GetSize();
+	const bool bMeshRunsAlongY = BoundsSize.Y > BoundsSize.X;
+	BaseMeshYawOffset = bMeshRunsAlongY ? 90.0f : 0.0f;
+
+	const float MeshLength = FMath::Max(BoundsSize.X, BoundsSize.Y);
+	const float MeshHeight = BoundsSize.Z;
+
+	if (bAutoSizeFromWallMesh)
+	{
+		if (MeshLength > KINDA_SMALL_NUMBER)
+		{
+			CellSize = MeshLength;
+		}
+		if (MeshHeight > KINDA_SMALL_NUMBER)
+		{
+			WallHeight = MeshHeight;
+		}
+	}
+	else
+	{
+		const float LengthScale = (MeshLength > KINDA_SMALL_NUMBER) ? (CellSize / MeshLength) : 1.0f;
+		const float HeightScale = (MeshHeight > KINDA_SMALL_NUMBER) ? (WallHeight / MeshHeight) : 1.0f;
+
+		ComputedWallScale = bMeshRunsAlongY
+			? FVector(1.0f, LengthScale, HeightScale)
+			: FVector(LengthScale, 1.0f, HeightScale);
+	}
+
+	// Local-space offset from the mesh pivot to its true bottom-center
+	MeshBottomCenterOffset = FVector(Bounds.GetCenter().X, Bounds.GetCenter().Y, Bounds.Min.Z);
+	RaisedZ = -(MeshBottomCenterOffset.Z * ComputedWallScale.Z);
+}
+
+void AYureiMaze::BeginPlay()
+{
+	Super::BeginPlay();
+
+	ClearGeneratedMaze();
+	ResolveWallDimensions();
+
+	const float SunkZ = GetSunkZ();
+	const float OffsetX = -(MeshBottomCenterOffset.X * ComputedWallScale.X);
+	const float OffsetY = -(MeshBottomCenterOffset.Y * ComputedWallScale.Y);
+
+	if (NoReturnWallAnchor)
+	{
+		NoReturnWallAnchor->SetRelativeLocationAndRotation(
+			FVector(MazeCols * CellSize, 1.5f * CellSize, 0.0f),
+			FRotator(0.0f, 90.0f + BaseMeshYawOffset, 0.0f)
+		);
+	}
+	if (ExitBlockingWallAnchor)
+	{
+		ExitBlockingWallAnchor->SetRelativeLocationAndRotation(
+			FVector((MazeCols + 0.5f) * CellSize, 2.0f * CellSize, 0.0f),
+			FRotator(0.0f, BaseMeshYawOffset, 0.0f)
+		);
+	}
+
+	// NoReturnWall starts sunk (open)
+	NoReturnEntry.MeshComp = NoReturnWallMesh;
+	NoReturnEntry.CurrentZ = SunkZ;
+	NoReturnEntry.TargetZ = SunkZ;
+	if (NoReturnWallMesh)
+	{
+		if (WallMesh)
+		{
+			NoReturnWallMesh->SetStaticMesh(WallMesh);
+		}
+		NoReturnWallMesh->SetRelativeScale3D(ComputedWallScale);
+		NoReturnWallMesh->SetRelativeLocation(FVector(OffsetX, OffsetY, SunkZ));
+	}
+
+	// ExitBlockingWall starts raised (blocking)
+	ExitBlockingEntry.MeshComp = ExitBlockingWallMesh;
+	ExitBlockingEntry.CurrentZ = RaisedZ;
+	ExitBlockingEntry.TargetZ = RaisedZ;
+	if (ExitBlockingWallMesh)
+	{
+		if (WallMesh)
+		{
+			ExitBlockingWallMesh->SetStaticMesh(WallMesh);
+		}
+		ExitBlockingWallMesh->SetRelativeScale3D(ComputedWallScale);
+		ExitBlockingWallMesh->SetRelativeLocation(FVector(OffsetX, OffsetY, RaisedZ));
+	}
+
+	const int32 ChosenPreset = bPickRandomPreset ? FMath::RandRange(0, 2) : FMath::Clamp(PresetIndex, 0, 2);
+	BuildMazeFromPreset(ChosenPreset, true);
+}
+
+void AYureiMaze::BuildMazeFromPreset(int32 Index, bool bIsRuntime)
+{
+	// 3 verified 7x4 solvable maze presets (15 chars wide x 9 rows tall).
+	// StartCell = (0, 1) [West EntranceShoji], GoalCell = (6, 1) [NoReturnWall gap into Corridor]
+	static const TArray<TArray<FString>> Presets = {
+		// Preset 0: Winding S-curves
+		{
+			TEXT("+-+-+-+-+-+-+-+"),
+			TEXT("|   |     |   |"),
+			TEXT("+ + + +-+ + + +"),
+			TEXT("| | | |   | | |"),
+			TEXT("+-+ + + +-+ + +"),
+			TEXT("|   | |   | | |"),
+			TEXT("+ +-+ +-+ + +-+"),
+			TEXT("|     |       |"),
+			TEXT("+-+-+-+-+-+-+-+")
+		},
+		// Preset 1: Deep lower sweep then zig-zag back up
+		{
+			TEXT("+-+-+-+-+-+-+-+"),
+			TEXT("| |     |     |"),
+			TEXT("+ + +-+ +-+-+ +"),
+			TEXT("| | |   |   | |"),
+			TEXT("+ + + +-+ + + +"),
+			TEXT("| | | |   | | |"),
+			TEXT("+ + + +-+ + + +"),
+			TEXT("|   |     |   |"),
+			TEXT("+-+-+-+-+-+-+-+")
+		},
+		// Preset 2: Tight vertical switchbacks across the room
+		{
+			TEXT("+-+-+-+-+-+-+-+"),
+			TEXT("|     |   |   |"),
+			TEXT("+-+-+ + + + + +"),
+			TEXT("|   | | | | | |"),
+			TEXT("+ + + + + + +-+"),
+			TEXT("| | | | | |   |"),
+			TEXT("+ + +-+ + +-+ +"),
+			TEXT("| |     |     |"),
+			TEXT("+-+-+-+-+-+-+-+")
+		}
+	};
+
+	const TArray<FString>& Grid = Presets[FMath::Clamp(Index, 0, Presets.Num() - 1)];
+
+	// 1. Optional outer perimeter walls (full 8x4 footprint)
+	if (bGeneratePerimeterWalls)
+	{
+		for (int32 c = 0; c < GridCols; ++c)
+		{
+			if (UStaticMeshComponent* W = SpawnWallComponent(TEXT("PerimeterN"), FVector((c + 0.5f) * CellSize, 0.0f, 0.0f), FRotator(0.0f, 0.0f, 0.0f)))
+			{
+				StaticWalls.Add(W);
+			}
+
+			if (UStaticMeshComponent* W = SpawnWallComponent(TEXT("PerimeterS"), FVector((c + 0.5f) * CellSize, GridRows * CellSize, 0.0f), FRotator(0.0f, 0.0f, 0.0f)))
+			{
+				StaticWalls.Add(W);
+			}
+		}
+
+		// West edge skips Entrance (r = 1); East edge skips ExitShoji (r = 3)
+		for (int32 r = 0; r < GridRows; ++r)
+		{
+			if (r != 1)
+			{
+				if (UStaticMeshComponent* W = SpawnWallComponent(TEXT("PerimeterW"), FVector(0.0f, (r + 0.5f) * CellSize, 0.0f), FRotator(0.0f, 90.0f, 0.0f)))
+				{
+					StaticWalls.Add(W);
+				}
+			}
+
+			if (r != 3)
+			{
+				if (UStaticMeshComponent* W = SpawnWallComponent(TEXT("PerimeterE"), FVector(GridCols * CellSize, (r + 0.5f) * CellSize, 0.0f), FRotator(0.0f, 90.0f, 0.0f)))
+				{
+					StaticWalls.Add(W);
+				}
+			}
+		}
+	}
+
+	// 2. Permanent dividing walls between Maze (Col 6) and GOAL/EXIT Corridor (Col 7)
+	// Row 1 is left open for NoReturnWall
+	for (int32 r = 0; r < MazeRows; ++r)
+	{
+		if (r != 1)
+		{
+			const FVector Loc(MazeCols * CellSize, (r + 0.5f) * CellSize, 0.0f);
+			if (UStaticMeshComponent* DivWall = SpawnWallComponent(TEXT("CorridorDivider"), Loc, FRotator(0.0f, 90.0f, 0.0f)))
+			{
+				StaticWalls.Add(DivWall);
+			}
+		}
+	}
+
+	// 3. Interior vertical maze walls (Columns 0..6)
+	for (int32 r = 0; r < MazeRows; ++r)
+	{
+		for (int32 c = 0; c < MazeCols - 1; ++c)
+		{
+			if (Grid[2 * r + 1][2 * c + 2] == TEXT('|'))
+			{
+				const FVector Loc((c + 1) * CellSize, (r + 0.5f) * CellSize, 0.0f);
+				if (UStaticMeshComponent* WallComp = SpawnWallComponent(TEXT("MazeWallV"), Loc, FRotator(0.0f, 90.0f, 0.0f)))
+				{
+					StaticWalls.Add(WallComp);
+				}
+			}
+		}
+	}
+
+	// 4. Interior horizontal maze walls (Columns 0..6)
+	for (int32 r = 0; r < MazeRows - 1; ++r)
+	{
+		for (int32 c = 0; c < MazeCols; ++c)
+		{
+			if (Grid[2 * r + 2][2 * c + 1] == TEXT('-'))
+			{
+				const FVector Loc((c + 0.5f) * CellSize, (r + 1) * CellSize, 0.0f);
+				if (UStaticMeshComponent* WallComp = SpawnWallComponent(TEXT("MazeWallH"), Loc, FRotator(0.0f, 0.0f, 0.0f)))
+				{
+					StaticWalls.Add(WallComp);
+				}
+			}
+		}
+	}
+
+	// 5. Solve via BFS from Entrance (0, 1) to Corridor Gap (6, 1) and place reveal walls + bells
+	BuildSolutionTurnsAndRevealWalls(Grid, FIntPoint(0, 1), FIntPoint(MazeCols - 1, 1), bIsRuntime);
+}
+
+UStaticMeshComponent* AYureiMaze::SpawnWallComponent(const TCHAR* BaseName, const FVector& RelativeLoc, const FRotator& RelativeRot)
+{
+	const FName UniqueName = MakeUniqueObjectName(this, UStaticMeshComponent::StaticClass(), BaseName);
+	UStaticMeshComponent* Comp = NewObject<UStaticMeshComponent>(this, UniqueName);
+	if (!Comp)
+	{
+		return nullptr;
+	}
+
+	const FRotator FinalRot = RelativeRot + FRotator(0.0f, BaseMeshYawOffset, 0.0f);
+	const FVector PivotCorrection = FinalRot.RotateVector(MeshBottomCenterOffset * ComputedWallScale);
+
+	Comp->SetupAttachment(MazeRoot);
+	Comp->SetRelativeLocationAndRotation(RelativeLoc - PivotCorrection, FinalRot);
+	Comp->SetRelativeScale3D(ComputedWallScale);
+	if (WallMesh)
+	{
+		Comp->SetStaticMesh(WallMesh);
+	}
+	Comp->RegisterComponent();
+	return Comp;
+}
+
+void AYureiMaze::BuildSolutionTurnsAndRevealWalls(const TArray<FString>& AsciiGrid, const FIntPoint& StartCell, const FIntPoint& GoalCell, bool bIsRuntime)
+{
+	TQueue<FIntPoint> Frontier;
+	TMap<FIntPoint, FIntPoint> CameFrom;
+
+	Frontier.Enqueue(StartCell);
+	CameFrom.Add(StartCell, StartCell);
+
+	static const FIntPoint Dirs[4] = {
+		FIntPoint(1, 0), FIntPoint(-1, 0), FIntPoint(0, 1), FIntPoint(0, -1)
+	};
+
+	bool bFound = false;
+	while (!Frontier.IsEmpty())
+	{
+		FIntPoint Current;
+		Frontier.Dequeue(Current);
+
+		if (Current == GoalCell)
+		{
+			bFound = true;
+			break;
+		}
+
+		for (const FIntPoint& Dir : Dirs)
+		{
+			const FIntPoint Next = Current + Dir;
+			if (Next.X < 0 || Next.X >= MazeCols || Next.Y < 0 || Next.Y >= MazeRows)
+			{
+				continue;
+			}
+			if (CameFrom.Contains(Next))
+			{
+				continue;
+			}
+
+			const int32 WallRow = (2 * Current.Y + 1) + Dir.Y;
+			const int32 WallCol = (2 * Current.X + 1) + Dir.X;
+			if (AsciiGrid[WallRow][WallCol] != TEXT(' '))
+			{
+				continue;
+			}
+
+			CameFrom.Add(Next, Current);
+			Frontier.Enqueue(Next);
+		}
+	}
+
+	if (!bFound)
+	{
+		return;
+	}
+
+	TArray<FIntPoint> SolutionPath;
+	FIntPoint Step = GoalCell;
+	while (Step != StartCell)
+	{
+		SolutionPath.Add(Step);
+		Step = CameFrom[Step];
+	}
+	SolutionPath.Add(StartCell);
+	Algo::Reverse(SolutionPath);
+
+	for (int32 i = 1; i < SolutionPath.Num() - 1; ++i)
+	{
+		const FIntPoint DirIn = SolutionPath[i] - SolutionPath[i - 1];
+		const FIntPoint DirOut = SolutionPath[i + 1] - SolutionPath[i];
+
+		if (DirIn == DirOut)
+		{
+			continue;
+		}
+
+		const FVector EdgeMidpoint(
+			(SolutionPath[i].X + 0.5f + DirOut.X * 0.5f) * CellSize,
+			(SolutionPath[i].Y + 0.5f + DirOut.Y * 0.5f) * CellSize,
+			0.0f
+		);
+		const FRotator EdgeRot = (DirOut.X != 0) ? FRotator(0.0f, 90.0f, 0.0f) : FRotator(0.0f, 0.0f, 0.0f);
+
+		int32 WallIdx = INDEX_NONE;
+		if (UStaticMeshComponent* RevealWall = SpawnWallComponent(TEXT("PathRevealWall"), EdgeMidpoint, EdgeRot))
+		{
+			FMovingWallEntry Entry;
+			Entry.MeshComp = RevealWall;
+			Entry.CurrentZ = RaisedZ;
+			Entry.TargetZ = RaisedZ;
+			WallIdx = PathRevealWalls.Add(Entry);
+		}
+
+		if (!bIsRuntime)
+		{
+			continue;
+		}
+
+		const FVector CornerLoc(
+			(SolutionPath[i].X + 0.5f) * CellSize,
+			(SolutionPath[i].Y + 0.5f) * CellSize,
+			120.0f
+		);
+
+		UAudioComponent* AudioComp = nullptr;
+		if (TurnBellSound)
+		{
+			const FName AudioName = MakeUniqueObjectName(this, UAudioComponent::StaticClass(), TEXT("TurnBellAudio"));
+			AudioComp = NewObject<UAudioComponent>(this, AudioName);
+			if (AudioComp)
+			{
+				AudioComp->SetupAttachment(MazeRoot);
+				AudioComp->SetRelativeLocation(CornerLoc);
+				AudioComp->SetSound(TurnBellSound);
+				AudioComp->bAutoActivate = false;
+				AudioComp->RegisterComponent();
+				TurnAudioComponents.Add(AudioComp);
+			}
+		}
+
+		const FName TriggerName = MakeUniqueObjectName(this, USphereComponent::StaticClass(), TEXT("TurnRevealTrigger"));
+		if (USphereComponent* Trigger = NewObject<USphereComponent>(this, TriggerName))
+		{
+			Trigger->SetupAttachment(MazeRoot);
+			Trigger->SetRelativeLocation(CornerLoc);
+			Trigger->InitSphereRadius(CellSize * TurnTriggerRadiusScale);
+			Trigger->SetCollisionProfileName(TEXT("OverlapAllDynamic"));
+			Trigger->OnComponentBeginOverlap.AddDynamic(this, &AYureiMaze::OnTurnTriggerOverlap);
+			Trigger->RegisterComponent();
+			TurnTriggers.Add(Trigger);
+
+			FTurnRevealNode Node;
+			Node.BellAudio = AudioComp;
+			Node.RevealWallIndex = WallIdx;
+			Node.bRevealed = false;
+			TriggerToRevealMap.Add(Trigger, Node);
+		}
+	}
+}
+
+void AYureiMaze::OnTurnTriggerOverlap(UPrimitiveComponent* OverlappedComp, AActor* OtherActor,
+	UPrimitiveComponent* OtherComp, int32 OtherBodyIndex, bool bFromSweep, const FHitResult& SweepResult)
+{
+	if (bGoalReached || !OtherActor || OtherActor == this)
+	{
+		return;
+	}
+
+	USphereComponent* Trigger = Cast<USphereComponent>(OverlappedComp);
+	if (!Trigger)
+	{
+		return;
+	}
+
+	FTurnRevealNode* Node = TriggerToRevealMap.Find(Trigger);
+	if (!Node)
+	{
+		return;
+	}
+
+	if (Node->BellAudio && !Node->BellAudio->IsPlaying())
+	{
+		Node->BellAudio->Play();
+	}
+
+	if (!Node->bRevealed && PathRevealWalls.IsValidIndex(Node->RevealWallIndex))
+	{
+		Node->bRevealed = true;
+		PathRevealWalls[Node->RevealWallIndex].TargetZ = GetSunkZ();
+		SetActorTickEnabled(true);
+	}
+}
+
+void AYureiMaze::OnBellObtained()
+{
+	if (bGoalReached)
+	{
+		return;
+	}
+	bGoalReached = true;
+
+	RaiseNoReturnWall();
+	LowerExitWall();
+	SilenceMazeBells();
+}
+
+void AYureiMaze::RaiseNoReturnWall()
+{
+	NoReturnEntry.TargetZ = RaisedZ;
+	SetActorTickEnabled(true);
+}
+
+void AYureiMaze::LowerExitWall()
+{
+	ExitBlockingEntry.TargetZ = GetSunkZ();
+	SetActorTickEnabled(true);
+}
+
+void AYureiMaze::SilenceMazeBells()
+{
+	for (UAudioComponent* AudioComp : TurnAudioComponents)
+	{
+		if (AudioComp && AudioComp->IsPlaying())
+		{
+			AudioComp->FadeOut(1.0f, 0.0f);
+		}
+	}
+}
+
+void AYureiMaze::Tick(float DeltaTime)
+{
+	Super::Tick(DeltaTime);
+
+	bool bAnyMoving = false;
+	bAnyMoving |= UpdateWallEntry(NoReturnEntry, DeltaTime);
+	bAnyMoving |= UpdateWallEntry(ExitBlockingEntry, DeltaTime);
+
+	for (FMovingWallEntry& Entry : PathRevealWalls)
+	{
+		bAnyMoving |= UpdateWallEntry(Entry, DeltaTime);
+	}
+
+	if (!bAnyMoving)
+	{
+		SetActorTickEnabled(false);
+	}
+}
+
+bool AYureiMaze::UpdateWallEntry(FMovingWallEntry& Entry, float DeltaTime)
+{
+	if (!Entry.MeshComp)
+	{
+		return false;
+	}
+
+	if (FMath::IsNearlyEqual(Entry.CurrentZ, Entry.TargetZ, 0.5f))
+	{
+		Entry.CurrentZ = Entry.TargetZ;
+		FVector Loc = Entry.MeshComp->GetRelativeLocation();
+		Loc.Z = Entry.CurrentZ;
+		Entry.MeshComp->SetRelativeLocation(Loc);
+		return false;
+	}
+
+	Entry.CurrentZ = FMath::FInterpConstantTo(Entry.CurrentZ, Entry.TargetZ, DeltaTime, WallMoveSpeed);
+	FVector Loc = Entry.MeshComp->GetRelativeLocation();
+	Loc.Z = Entry.CurrentZ;
+	Entry.MeshComp->SetRelativeLocation(Loc);
+	return true;
+}
