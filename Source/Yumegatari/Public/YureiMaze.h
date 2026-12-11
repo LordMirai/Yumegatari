@@ -29,9 +29,7 @@ struct FTurnRevealNode
 {
 	GENERATED_BODY()
 
-	UPROPERTY()
-	TObjectPtr<UAudioComponent> BellAudio = nullptr;
-
+	int32 WaypointIndex = INDEX_NONE;
 	int32 RevealWallIndex = INDEX_NONE;
 	bool bRevealed = false;
 };
@@ -58,12 +56,18 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Assets")
 	TObjectPtr<USoundBase> TurnBellSound = nullptr;
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Assets")
+	TSubclassOf<AActor> BellsPickupClass = nullptr;
+	
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Assets")
+	TObjectPtr<USoundBase> WallLowerSound = nullptr;
+
 	// --- Layout & Sizing (UE cm) ---
-	// Builds the maze in the editor viewport so you can align doors and anchors visually
+	// Builds the maze in the editor viewport so you can align doors visually
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Layout")
 	bool bPreviewMazeInEditor = true;
 
-	// Spawns outer perimeter walls with openings at Entrance (West) and Goal (East)
+	// Spawns outer perimeter walls with openings at Entrance (West) and Exit (East)
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Layout")
 	bool bGeneratePerimeterWalls = true;
 
@@ -89,15 +93,26 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Layout", meta = (ClampMin = "0", ClampMax = "2"))
 	int32 PresetIndex = 0;
 
+	// Grid cell for spawning BP_BellsPickup (default: Col 7, Row 0 -- top corner of the exit corridor)
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Layout")
+	FIntPoint BellsSpawnCell = FIntPoint(7, 0);
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Layout")
+	float BellsSpawnZOffset = 50.0f;
+
 	// --- Movement & Triggers ---
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Movement", meta = (ClampMin = "10.0"))
 	float WallMoveSpeed = 250.0f;
+
+	// Speed (cm/s) at which the single guide bell zips to the next corner
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Movement", meta = (ClampMin = "100.0"))
+	float BellMoveSpeed = 1800.0f;
 
 	// Fraction of CellSize used as the radius for each corner's bell & path-reveal trigger
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Movement", meta = (ClampMin = "0.2", ClampMax = "1.5"))
 	float TurnTriggerRadiusScale = 0.55f;
 
-	// --- Anchors (Drag these in BP_YureiMaze Viewport to align with your exit/goal gap) ---
+	// --- Anchors ---
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "YureiMaze|Components")
 	TObjectPtr<USceneComponent> MazeRoot = nullptr;
 
@@ -131,6 +146,7 @@ private:
 	static constexpr int32 GridRows = 4;
 
 	bool bGoalReached = false;
+	bool bPendingBellPlayAtWaypoint = false;
 
 	FVector ComputedWallScale = FVector::OneVector;
 	float BaseMeshYawOffset = 0.0f;
@@ -144,19 +160,26 @@ private:
 	TArray<FMovingWallEntry> PathRevealWalls;
 
 	UPROPERTY(Transient)
-	TArray<TObjectPtr<UAudioComponent>> TurnAudioComponents;
-
-	UPROPERTY(Transient)
 	TArray<TObjectPtr<USphereComponent>> TurnTriggers;
 
 	UPROPERTY(Transient)
 	TMap<TObjectPtr<USphereComponent>, FTurnRevealNode> TriggerToRevealMap;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UAudioComponent> GuideBellAudio = nullptr;
+
+	TArray<FVector> GuideWaypoints;
+	int32 CurrentGuideWaypointIndex = 0;
+
+	UPROPERTY(Transient)
+	TObjectPtr<AActor> SpawnedBellsActor = nullptr;
 
 	FMovingWallEntry NoReturnEntry;
 	FMovingWallEntry ExitBlockingEntry;
 
 	void ClearGeneratedMaze();
 	void ResolveWallDimensions();
+	void SpawnBellsPickup();
 	void BuildMazeFromPreset(int32 Index, bool bIsRuntime);
 	UStaticMeshComponent* SpawnWallComponent(const TCHAR* BaseName, const FVector& RelativeLoc, const FRotator& RelativeRot);
 	void BuildSolutionTurnsAndRevealWalls(const TArray<FString>& AsciiGrid, const FIntPoint& StartCell, const FIntPoint& GoalCell, bool bIsRuntime);

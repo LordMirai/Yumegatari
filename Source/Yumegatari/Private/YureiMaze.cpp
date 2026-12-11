@@ -7,7 +7,9 @@
 #include "Components/StaticMeshComponent.h"
 #include "Containers/Queue.h"
 #include "Engine/StaticMesh.h"
+#include "GameFramework/Pawn.h"
 #include "Sound/SoundBase.h"
+#include "Kismet/GameplayStatics.h"
 
 namespace
 {
@@ -22,59 +24,47 @@ AYureiMaze::AYureiMaze()
 	PrimaryActorTick.bStartWithTickEnabled = false;
 
 	MazeRoot = CreateDefaultSubobject<USceneComponent>(TEXT("MazeRoot"));
+	MazeRoot->SetMobility(EComponentMobility::Movable);
 	SetRootComponent(MazeRoot);
 
 	NoReturnWallAnchor = CreateDefaultSubobject<USceneComponent>(TEXT("NoReturnWallAnchor"));
+	NoReturnWallAnchor->SetMobility(EComponentMobility::Movable);
 	NoReturnWallAnchor->SetupAttachment(MazeRoot);
 
 	NoReturnWallMesh = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("NoReturnWallMesh"));
+	NoReturnWallMesh->SetMobility(EComponentMobility::Movable);
 	NoReturnWallMesh->SetupAttachment(NoReturnWallAnchor);
 
 	ExitBlockingWallAnchor = CreateDefaultSubobject<USceneComponent>(TEXT("ExitBlockingWallAnchor"));
+	ExitBlockingWallAnchor->SetMobility(EComponentMobility::Movable);
 	ExitBlockingWallAnchor->SetupAttachment(MazeRoot);
 
 	ExitBlockingWallMesh = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("ExitBlockingWallMesh"));
+	ExitBlockingWallMesh->SetMobility(EComponentMobility::Movable);
 	ExitBlockingWallMesh->SetupAttachment(ExitBlockingWallAnchor);
 }
 
 void AYureiMaze::ClearGeneratedMaze()
 {
-	for (UStaticMeshComponent* Comp : StaticWalls)
+	TArray<UActorComponent*> AllComps;
+	GetComponents(AllComps);
+	for (UActorComponent* Comp : AllComps)
 	{
-		if (Comp)
+		if (Comp && Comp->ComponentHasTag(TEXT("YureiMazeGenerated")))
 		{
 			Comp->DestroyComponent();
 		}
 	}
+
 	StaticWalls.Empty();
-
-	for (FMovingWallEntry& Entry : PathRevealWalls)
-	{
-		if (Entry.MeshComp)
-		{
-			Entry.MeshComp->DestroyComponent();
-		}
-	}
 	PathRevealWalls.Empty();
-
-	for (UAudioComponent* Audio : TurnAudioComponents)
-	{
-		if (Audio)
-		{
-			Audio->DestroyComponent();
-		}
-	}
-	TurnAudioComponents.Empty();
-
-	for (USphereComponent* Trigger : TurnTriggers)
-	{
-		if (Trigger)
-		{
-			Trigger->DestroyComponent();
-		}
-	}
 	TurnTriggers.Empty();
 	TriggerToRevealMap.Empty();
+
+	bPendingBellPlayAtWaypoint = false;
+	GuideBellAudio = nullptr;
+	GuideWaypoints.Empty();
+	CurrentGuideWaypointIndex = 0;
 }
 
 void AYureiMaze::OnConstruction(const FTransform& Transform)
@@ -234,6 +224,36 @@ void AYureiMaze::BeginPlay()
 
 	const int32 ChosenPreset = bPickRandomPreset ? FMath::RandRange(0, 2) : FMath::Clamp(PresetIndex, 0, 2);
 	BuildMazeFromPreset(ChosenPreset, true);
+	SpawnBellsPickup();
+}
+
+void AYureiMaze::SpawnBellsPickup()
+{
+	if (!BellsPickupClass || !GetWorld())
+	{
+		return;
+	}
+
+	const FVector LocalLoc(
+		(BellsSpawnCell.X + 0.5f) * CellSize,
+		(BellsSpawnCell.Y + 0.5f) * CellSize,
+		BellsSpawnZOffset
+	);
+	const FTransform SpawnTransform(GetActorRotation(), GetActorTransform().TransformPosition(LocalLoc));
+
+	FActorSpawnParameters SpawnParams;
+	SpawnParams.Owner = this;
+	SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+
+	SpawnedBellsActor = GetWorld()->SpawnActor<AActor>(BellsPickupClass, SpawnTransform, SpawnParams);
+	if (SpawnedBellsActor)
+	{
+		// Auto-wire BP_BellsPickup's TargetMaze variable to this AYureiMaze instance
+		if (FObjectProperty* TargetMazeProp = FindFProperty<FObjectProperty>(SpawnedBellsActor->GetClass(), TEXT("TargetMaze")))
+		{
+			TargetMazeProp->SetObjectPropertyValue_InContainer(SpawnedBellsActor, this);
+		}
+	}
 }
 
 void AYureiMaze::BuildMazeFromPreset(int32 Index, bool bIsRuntime)
@@ -364,7 +384,7 @@ void AYureiMaze::BuildMazeFromPreset(int32 Index, bool bIsRuntime)
 		}
 	}
 
-	// 5. Solve via BFS from Entrance (0, 1) to Corridor Gap (6, 1) and place reveal walls + bells
+	// 5. Solve via BFS from Entrance (0, 1) to Corridor Gap (6, 1) and place reveal walls + guide bell
 	BuildSolutionTurnsAndRevealWalls(Grid, FIntPoint(0, 1), FIntPoint(MazeCols - 1, 1), bIsRuntime);
 }
 
@@ -380,6 +400,8 @@ UStaticMeshComponent* AYureiMaze::SpawnWallComponent(const TCHAR* BaseName, cons
 	const FRotator FinalRot = RelativeRot + FRotator(0.0f, BaseMeshYawOffset, 0.0f);
 	const FVector PivotCorrection = FinalRot.RotateVector(MeshBottomCenterOffset * ComputedWallScale);
 
+	Comp->ComponentTags.Add(TEXT("YureiMazeGenerated"));
+	Comp->SetMobility(EComponentMobility::Movable);
 	Comp->SetupAttachment(MazeRoot);
 	Comp->SetRelativeLocationAndRotation(RelativeLoc - PivotCorrection, FinalRot);
 	Comp->SetRelativeScale3D(ComputedWallScale);
@@ -491,39 +513,56 @@ void AYureiMaze::BuildSolutionTurnsAndRevealWalls(const TArray<FString>& AsciiGr
 			(SolutionPath[i].Y + 0.5f) * CellSize,
 			120.0f
 		);
-
-		UAudioComponent* AudioComp = nullptr;
-		if (TurnBellSound)
-		{
-			const FName AudioName = MakeUniqueObjectName(this, UAudioComponent::StaticClass(), TEXT("TurnBellAudio"));
-			AudioComp = NewObject<UAudioComponent>(this, AudioName);
-			if (AudioComp)
-			{
-				AudioComp->SetupAttachment(MazeRoot);
-				AudioComp->SetRelativeLocation(CornerLoc);
-				AudioComp->SetSound(TurnBellSound);
-				AudioComp->bAutoActivate = false;
-				AudioComp->RegisterComponent();
-				TurnAudioComponents.Add(AudioComp);
-			}
-		}
+		const int32 WaypointIdx = GuideWaypoints.Add(CornerLoc);
 
 		const FName TriggerName = MakeUniqueObjectName(this, USphereComponent::StaticClass(), TEXT("TurnRevealTrigger"));
 		if (USphereComponent* Trigger = NewObject<USphereComponent>(this, TriggerName))
 		{
+			Trigger->ComponentTags.Add(TEXT("YureiMazeGenerated"));
 			Trigger->SetupAttachment(MazeRoot);
 			Trigger->SetRelativeLocation(CornerLoc);
 			Trigger->InitSphereRadius(CellSize * TurnTriggerRadiusScale);
-			Trigger->SetCollisionProfileName(TEXT("OverlapAllDynamic"));
+			Trigger->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+			Trigger->SetCollisionObjectType(ECC_WorldDynamic);
+			Trigger->SetCollisionResponseToAllChannels(ECR_Ignore);
+			Trigger->SetCollisionResponseToChannel(ECC_Pawn, ECR_Overlap);
+			Trigger->SetGenerateOverlapEvents(true);
 			Trigger->OnComponentBeginOverlap.AddDynamic(this, &AYureiMaze::OnTurnTriggerOverlap);
 			Trigger->RegisterComponent();
 			TurnTriggers.Add(Trigger);
 
 			FTurnRevealNode Node;
-			Node.BellAudio = AudioComp;
+			Node.WaypointIndex = WaypointIdx;
 			Node.RevealWallIndex = WallIdx;
 			Node.bRevealed = false;
 			TriggerToRevealMap.Add(Trigger, Node);
+		}
+	}
+
+	// Final waypoint is the BellsPickup location in the corridor
+	if (bIsRuntime)
+	{
+		const FVector BellsLoc(
+			(BellsSpawnCell.X + 0.5f) * CellSize,
+			(BellsSpawnCell.Y + 0.5f) * CellSize,
+			FMath::Max(BellsSpawnZOffset, 120.0f)
+		);
+		GuideWaypoints.Add(BellsLoc);
+
+		if (TurnBellSound && GuideWaypoints.Num() > 0)
+		{
+			const FName AudioName = MakeUniqueObjectName(this, UAudioComponent::StaticClass(), TEXT("GuideBellAudio"));
+			GuideBellAudio = NewObject<UAudioComponent>(this, AudioName);
+			if (GuideBellAudio)
+			{
+				GuideBellAudio->ComponentTags.Add(TEXT("YureiMazeGenerated"));
+				GuideBellAudio->SetMobility(EComponentMobility::Movable);
+				GuideBellAudio->SetupAttachment(MazeRoot);
+				GuideBellAudio->SetRelativeLocation(GuideWaypoints[0]);
+				GuideBellAudio->SetSound(TurnBellSound);
+				GuideBellAudio->bAutoActivate = true;
+				GuideBellAudio->RegisterComponent();
+			}
 		}
 	}
 }
@@ -531,7 +570,7 @@ void AYureiMaze::BuildSolutionTurnsAndRevealWalls(const TArray<FString>& AsciiGr
 void AYureiMaze::OnTurnTriggerOverlap(UPrimitiveComponent* OverlappedComp, AActor* OtherActor,
 	UPrimitiveComponent* OtherComp, int32 OtherBodyIndex, bool bFromSweep, const FHitResult& SweepResult)
 {
-	if (bGoalReached || !OtherActor || OtherActor == this)
+	if (bGoalReached || !OtherActor || !Cast<APawn>(OtherActor))
 	{
 		return;
 	}
@@ -548,15 +587,32 @@ void AYureiMaze::OnTurnTriggerOverlap(UPrimitiveComponent* OverlappedComp, AActo
 		return;
 	}
 
-	if (Node->BellAudio && !Node->BellAudio->IsPlaying())
-	{
-		Node->BellAudio->Play();
-	}
+	bool bNeedsTick = false;
 
 	if (!Node->bRevealed && PathRevealWalls.IsValidIndex(Node->RevealWallIndex))
 	{
 		Node->bRevealed = true;
-		PathRevealWalls[Node->RevealWallIndex].TargetZ = GetSunkZ();
+		FMovingWallEntry& WallEntry = PathRevealWalls[Node->RevealWallIndex];
+		WallEntry.TargetZ = GetSunkZ();
+
+		if (WallLowerSound && WallEntry.MeshComp)
+		{
+			UGameplayStatics::PlaySoundAtLocation(this, WallLowerSound, WallEntry.MeshComp->GetComponentLocation());
+		}
+
+		bNeedsTick = true;
+	}
+
+	// Advance the single guide bell to the next corner (plays once it arrives there)
+	if (Node->WaypointIndex != INDEX_NONE && CurrentGuideWaypointIndex <= Node->WaypointIndex)
+	{
+		CurrentGuideWaypointIndex = FMath::Min(Node->WaypointIndex + 1, GuideWaypoints.Num() - 1);
+		bPendingBellPlayAtWaypoint = true;
+		bNeedsTick = true;
+	}
+
+	if (bNeedsTick)
+	{
 		SetActorTickEnabled(true);
 	}
 }
@@ -583,17 +639,18 @@ void AYureiMaze::RaiseNoReturnWall()
 void AYureiMaze::LowerExitWall()
 {
 	ExitBlockingEntry.TargetZ = GetSunkZ();
+	if (WallLowerSound && ExitBlockingEntry.MeshComp)
+	{
+		UGameplayStatics::PlaySoundAtLocation(this, WallLowerSound, ExitBlockingEntry.MeshComp->GetComponentLocation());
+	}
 	SetActorTickEnabled(true);
 }
 
 void AYureiMaze::SilenceMazeBells()
 {
-	for (UAudioComponent* AudioComp : TurnAudioComponents)
+	if (GuideBellAudio && GuideBellAudio->IsPlaying())
 	{
-		if (AudioComp && AudioComp->IsPlaying())
-		{
-			AudioComp->FadeOut(1.0f, 0.0f);
-		}
+		GuideBellAudio->FadeOut(1.0f, 0.0f);
 	}
 }
 
@@ -608,6 +665,28 @@ void AYureiMaze::Tick(float DeltaTime)
 	for (FMovingWallEntry& Entry : PathRevealWalls)
 	{
 		bAnyMoving |= UpdateWallEntry(Entry, DeltaTime);
+	}
+
+	// Zip the single guide bell toward its current target waypoint
+	if (GuideBellAudio && GuideWaypoints.IsValidIndex(CurrentGuideWaypointIndex))
+	{
+		const FVector CurrentLoc = GuideBellAudio->GetRelativeLocation();
+		const FVector TargetLoc = GuideWaypoints[CurrentGuideWaypointIndex];
+
+		if (!CurrentLoc.Equals(TargetLoc, 1.0f))
+		{
+			const FVector NewLoc = FMath::VInterpConstantTo(CurrentLoc, TargetLoc, DeltaTime, BellMoveSpeed);
+			GuideBellAudio->SetRelativeLocation(NewLoc);
+			bAnyMoving = true;
+		}
+		else if (bPendingBellPlayAtWaypoint)
+		{
+			bPendingBellPlayAtWaypoint = false;
+			if (!bGoalReached && GuideBellAudio->GetPlayState() == EAudioComponentPlayState::Stopped)
+			{
+				GuideBellAudio->Play();
+			}
+		}
 	}
 
 	if (!bAnyMoving)
