@@ -8,14 +8,59 @@
 #include "Containers/Queue.h"
 #include "Engine/StaticMesh.h"
 #include "GameFramework/Pawn.h"
-#include "Sound/SoundBase.h"
 #include "Kismet/GameplayStatics.h"
+#include "Sound/SoundBase.h"
 
 namespace
 {
 	// Columns 0..6 are the 7x4 maze; Column 7 is the 1x4 GOAL-to-EXIT corridor
 	constexpr int32 MazeCols = 7;
 	constexpr int32 MazeRows = 4;
+
+	const TArray<TArray<FString>>& GetMazePresets()
+	{
+		// 3 verified 7x4 solvable maze presets (15 chars wide x 9 rows tall).
+		// StartCell = (0, 1) [West EntranceShoji], GoalCell = (6, 1) [NoReturnWall gap into Corridor]
+		static const TArray<TArray<FString>> Presets = {
+			// Preset 0: Winding S-curves
+			{
+				TEXT("+-+-+-+-+-+-+-+"),
+				TEXT("|   |     |   |"),
+				TEXT("+ + + +-+ + + +"),
+				TEXT("| | | |   | | |"),
+				TEXT("+-+ + + +-+ + +"),
+				TEXT("|   | |   | | |"),
+				TEXT("+ +-+ +-+ + +-+"),
+				TEXT("|     |       |"),
+				TEXT("+-+-+-+-+-+-+-+")
+			},
+			// Preset 1: Deep lower sweep then zig-zag back up
+			{
+				TEXT("+-+-+-+-+-+-+-+"),
+				TEXT("| |     |     |"),
+				TEXT("+ + +-+ +-+-+ +"),
+				TEXT("| | |   |   | |"),
+				TEXT("+ + + +-+ + + +"),
+				TEXT("| | | |   | | |"),
+				TEXT("+ + + +-+ + + +"),
+				TEXT("|   |     |   |"),
+				TEXT("+-+-+-+-+-+-+-+")
+			},
+			// Preset 2: Tight vertical switchbacks across the room
+			{
+				TEXT("+-+-+-+-+-+-+-+"),
+				TEXT("|     |   |   |"),
+				TEXT("+-+-+ + + + + +"),
+				TEXT("|   | | | | | |"),
+				TEXT("+ + + + + + +-+"),
+				TEXT("| | | | | |   |"),
+				TEXT("+ + +-+ + +-+ +"),
+				TEXT("| |     |     |"),
+				TEXT("+-+-+-+-+-+-+-+")
+			}
+		};
+		return Presets;
+	}
 }
 
 AYureiMaze::AYureiMaze()
@@ -56,6 +101,21 @@ void AYureiMaze::ClearGeneratedMaze()
 		}
 	}
 
+	for (AActor* Lamp : SpawnedLampActors)
+	{
+		if (IsValid(Lamp))
+		{
+			Lamp->Destroy();
+		}
+	}
+	SpawnedLampActors.Empty();
+
+	if (IsValid(SpawnedBellsActor))
+	{
+		SpawnedBellsActor->Destroy();
+	}
+	SpawnedBellsActor = nullptr;
+
 	StaticWalls.Empty();
 	PathRevealWalls.Empty();
 	TurnTriggers.Empty();
@@ -65,6 +125,102 @@ void AYureiMaze::ClearGeneratedMaze()
 	GuideBellAudio = nullptr;
 	GuideWaypoints.Empty();
 	CurrentGuideWaypointIndex = 0;
+}
+
+void AYureiMaze::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	ClearGeneratedMaze();
+	Super::EndPlay(EndPlayReason);
+}
+
+void AYureiMaze::AttachUpperWallTiers(UStaticMeshComponent* BaseWallComp)
+{
+	const int32 StackCount = FMath::Max(1, WallStackCount);
+	if (!BaseWallComp || StackCount <= 1)
+	{
+		return;
+	}
+
+	const float UnscaledTierHeight = (ComputedWallScale.Z > KINDA_SMALL_NUMBER)
+		? (WallHeight / ComputedWallScale.Z)
+		: WallHeight;
+
+	for (int32 Tier = 1; Tier < StackCount; ++Tier)
+	{
+		const FName TierName = MakeUniqueObjectName(this, UStaticMeshComponent::StaticClass(), TEXT("WallUpperTier"));
+		UStaticMeshComponent* TierComp = NewObject<UStaticMeshComponent>(this, TierName);
+		if (!TierComp)
+		{
+			continue;
+		}
+
+		TierComp->ComponentTags.Add(TEXT("YureiMazeGenerated"));
+		TierComp->SetMobility(EComponentMobility::Movable);
+		TierComp->SetupAttachment(BaseWallComp);
+		TierComp->SetRelativeLocationAndRotation(FVector(0.0f, 0.0f, UnscaledTierHeight * Tier), FRotator::ZeroRotator);
+		TierComp->SetRelativeScale3D(FVector::OneVector);
+		if (WallMesh)
+		{
+			TierComp->SetStaticMesh(WallMesh);
+		}
+		TierComp->RegisterComponent();
+	}
+}
+
+void AYureiMaze::SpawnRoof()
+{
+	if (!bGenerateRoof)
+	{
+		return;
+	}
+
+	UStaticMesh* ActiveRoofMesh = RoofMesh;
+	bool bUsingFallbackCube = false;
+	if (!ActiveRoofMesh)
+	{
+		ActiveRoofMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
+		bUsingFallbackCube = (ActiveRoofMesh != nullptr);
+	}
+
+	if (!ActiveRoofMesh)
+	{
+		return;
+	}
+
+	const FName RoofName = MakeUniqueObjectName(this, UStaticMeshComponent::StaticClass(), TEXT("MazeRoof"));
+	UStaticMeshComponent* RoofComp = NewObject<UStaticMeshComponent>(this, RoofName);
+	if (!RoofComp)
+	{
+		return;
+	}
+
+	const FBox Bounds = ActiveRoofMesh->GetBoundingBox();
+	const FVector BoundsSize = Bounds.GetSize();
+
+	const float TargetWidth = (GridCols * CellSize) + (RoofOverhang * 2.0f);
+	const float TargetDepth = (GridRows * CellSize) + (RoofOverhang * 2.0f);
+
+	const float ScaleX = (BoundsSize.X > KINDA_SMALL_NUMBER) ? (TargetWidth / BoundsSize.X) : 1.0f;
+	const float ScaleY = (BoundsSize.Y > KINDA_SMALL_NUMBER) ? (TargetDepth / BoundsSize.Y) : 1.0f;
+	const float ScaleZ = bUsingFallbackCube ? 0.2f : 1.0f;
+
+	const float CenterX = (GridCols * CellSize) * 0.5f;
+	const float CenterY = (GridRows * CellSize) * 0.5f;
+	const float RoofBaseZ = GetTotalWallHeight();
+
+	const FVector RoofLoc(
+		CenterX - (Bounds.GetCenter().X * ScaleX),
+		CenterY - (Bounds.GetCenter().Y * ScaleY),
+		RoofBaseZ - (Bounds.Min.Z * ScaleZ)
+	);
+
+	RoofComp->ComponentTags.Add(TEXT("YureiMazeGenerated"));
+	RoofComp->SetMobility(EComponentMobility::Movable);
+	RoofComp->SetupAttachment(MazeRoot);
+	RoofComp->SetRelativeLocationAndRotation(RoofLoc, FRotator::ZeroRotator);
+	RoofComp->SetRelativeScale3D(FVector(ScaleX, ScaleY, ScaleZ));
+	RoofComp->SetStaticMesh(ActiveRoofMesh);
+	RoofComp->RegisterComponent();
 }
 
 void AYureiMaze::OnConstruction(const FTransform& Transform)
@@ -96,6 +252,7 @@ void AYureiMaze::OnConstruction(const FTransform& Transform)
 		}
 		NoReturnWallMesh->SetRelativeScale3D(ComputedWallScale);
 		NoReturnWallMesh->SetRelativeLocation(LocalXYOffset);
+		AttachUpperWallTiers(NoReturnWallMesh);
 	}
 
 	// Auto-position ExitBlockingWall horizontally across the Corridor between Row 1 and Row 2
@@ -114,11 +271,13 @@ void AYureiMaze::OnConstruction(const FTransform& Transform)
 		}
 		ExitBlockingWallMesh->SetRelativeScale3D(ComputedWallScale);
 		ExitBlockingWallMesh->SetRelativeLocation(LocalXYOffset);
+		AttachUpperWallTiers(ExitBlockingWallMesh);
 	}
 
 	if (bPreviewMazeInEditor)
 	{
 		BuildMazeFromPreset(FMath::Clamp(PresetIndex, 0, 2), false);
+		SpawnRoof();
 	}
 }
 
@@ -206,6 +365,7 @@ void AYureiMaze::BeginPlay()
 		}
 		NoReturnWallMesh->SetRelativeScale3D(ComputedWallScale);
 		NoReturnWallMesh->SetRelativeLocation(FVector(OffsetX, OffsetY, SunkZ));
+		AttachUpperWallTiers(NoReturnWallMesh);
 	}
 
 	// ExitBlockingWall starts raised (blocking)
@@ -220,11 +380,18 @@ void AYureiMaze::BeginPlay()
 		}
 		ExitBlockingWallMesh->SetRelativeScale3D(ComputedWallScale);
 		ExitBlockingWallMesh->SetRelativeLocation(FVector(OffsetX, OffsetY, RaisedZ));
+		AttachUpperWallTiers(ExitBlockingWallMesh);
 	}
 
-	const int32 ChosenPreset = bPickRandomPreset ? FMath::RandRange(0, 2) : FMath::Clamp(PresetIndex, 0, 2);
+	const TArray<TArray<FString>>& Presets = GetMazePresets();
+	const int32 ChosenPreset = bPickRandomPreset
+		? FMath::RandRange(0, Presets.Num() - 1)
+		: FMath::Clamp(PresetIndex, 0, Presets.Num() - 1);
+
 	BuildMazeFromPreset(ChosenPreset, true);
+	SpawnRoof();
 	SpawnBellsPickup();
+	SpawnLamps(Presets[ChosenPreset]);
 }
 
 void AYureiMaze::SpawnBellsPickup()
@@ -256,49 +423,112 @@ void AYureiMaze::SpawnBellsPickup()
 	}
 }
 
+AActor* AYureiMaze::SpawnSingleLamp(const FVector& LocalLoc, float LocalYaw)
+{
+	if (!LampActorClass || !GetWorld())
+	{
+		return nullptr;
+	}
+
+	const FRotator WorldRot = (GetActorQuat() * FRotator(0.0f, LocalYaw, 0.0f).Quaternion()).Rotator();
+	const FVector WorldLoc = GetActorTransform().TransformPosition(LocalLoc);
+
+	FActorSpawnParameters SpawnParams;
+	SpawnParams.Owner = this;
+	SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+
+	if (AActor* Lamp = GetWorld()->SpawnActor<AActor>(LampActorClass, FTransform(WorldRot, WorldLoc), SpawnParams))
+	{
+		SpawnedLampActors.Add(Lamp);
+		return Lamp;
+	}
+	return nullptr;
+}
+
+void AYureiMaze::SpawnLamps(const TArray<FString>& AsciiGrid)
+{
+	if (!LampActorClass || !GetWorld())
+	{
+		return;
+	}
+
+	// 1. Exterior perimeter lamps surrounding the 8x4 structure
+	if (bSpawnExteriorLamps)
+	{
+		const int32 Step = FMath::Max(1, ExteriorLampCellSpacing);
+		const float MaxX = GridCols * CellSize;
+		const float MaxY = GridRows * CellSize;
+
+		// North & South exterior walls
+		for (int32 c = 0; c <= GridCols; c += Step)
+		{
+			const float X = c * CellSize;
+			SpawnSingleLamp(FVector(X, -ExteriorLampOffset, 0.0f), -90.0f);
+			SpawnSingleLamp(FVector(X, MaxY + ExteriorLampOffset, 0.0f), 90.0f);
+		}
+
+		// West exterior wall (flanking Entrance at Row 1 + corners)
+		SpawnSingleLamp(FVector(-ExteriorLampOffset, 1.0f * CellSize, 0.0f), 180.0f);
+		SpawnSingleLamp(FVector(-ExteriorLampOffset, 2.0f * CellSize, 0.0f), 180.0f);
+
+		// East exterior wall (flanking Exit at Row 3 + upper corner)
+		SpawnSingleLamp(FVector(MaxX + ExteriorLampOffset, 1.0f * CellSize, 0.0f), 0.0f);
+		SpawnSingleLamp(FVector(MaxX + ExteriorLampOffset, 3.0f * CellSize, 0.0f), 0.0f);
+		SpawnSingleLamp(FVector(MaxX + ExteriorLampOffset, 4.0f * CellSize, 0.0f), 0.0f);
+	}
+
+	// 2. Interior lamps tucked into static-wall corners to illuminate the roofed maze
+	if (bSpawnInteriorLamps)
+	{
+		const int32 Interval = FMath::Max(1, InteriorLampCellInterval);
+		const float Inset = FMath::Clamp(InteriorLampCornerOffset, 25.0f, CellSize * 0.35f);
+
+		for (int32 r = 0; r < MazeRows; ++r)
+		{
+			for (int32 c = 0; c < MazeCols; ++c)
+			{
+				// Keep Entrance cell (0,1) and Corridor threshold (6,1) clear
+				if ((c == 0 && r == 1) || (c == MazeCols - 1 && r == 1))
+				{
+					continue;
+				}
+
+				if (((c + r * 2) % Interval) != 0)
+				{
+					continue;
+				}
+
+				const bool bWallN = (AsciiGrid[2 * r][2 * c + 1] != TEXT(' '));
+				const bool bWallS = (AsciiGrid[2 * r + 2][2 * c + 1] != TEXT(' '));
+				const bool bWallW = (AsciiGrid[2 * r + 1][2 * c] != TEXT(' '));
+				const bool bWallE = (AsciiGrid[2 * r + 1][2 * c + 2] != TEXT(' '));
+
+				if (!bWallN && !bWallS && !bWallW && !bWallE)
+				{
+					continue;
+				}
+
+				const float LocalX = bWallE ? (CellSize - Inset) : Inset;
+				const float LocalY = bWallS ? (CellSize - Inset) : Inset;
+				const FVector LampLoc(c * CellSize + LocalX, r * CellSize + LocalY, 0.0f);
+
+				// Face toward the center of the cell
+				const FVector ToCellCenter(CellSize * 0.5f - LocalX, CellSize * 0.5f - LocalY, 0.0f);
+				const float Yaw = ToCellCenter.Rotation().Yaw;
+
+				SpawnSingleLamp(LampLoc, Yaw);
+			}
+		}
+
+		// Two corridor lamps: one near the Bells goal (7,0) and one near ExitShoji (7,3)
+		SpawnSingleLamp(FVector((MazeCols + 1) * CellSize - Inset, Inset, 0.0f), 135.0f);
+		SpawnSingleLamp(FVector(MazeCols * CellSize + Inset, (MazeRows - 1) * CellSize + Inset, 0.0f), 45.0f);
+	}
+}
+
 void AYureiMaze::BuildMazeFromPreset(int32 Index, bool bIsRuntime)
 {
-	// 3 verified 7x4 solvable maze presets (15 chars wide x 9 rows tall).
-	// StartCell = (0, 1) [West EntranceShoji], GoalCell = (6, 1) [NoReturnWall gap into Corridor]
-	static const TArray<TArray<FString>> Presets = {
-		// Preset 0: Winding S-curves
-		{
-			TEXT("+-+-+-+-+-+-+-+"),
-			TEXT("|   |     |   |"),
-			TEXT("+ + + +-+ + + +"),
-			TEXT("| | | |   | | |"),
-			TEXT("+-+ + + +-+ + +"),
-			TEXT("|   | |   | | |"),
-			TEXT("+ +-+ +-+ + +-+"),
-			TEXT("|     |       |"),
-			TEXT("+-+-+-+-+-+-+-+")
-		},
-		// Preset 1: Deep lower sweep then zig-zag back up
-		{
-			TEXT("+-+-+-+-+-+-+-+"),
-			TEXT("| |     |     |"),
-			TEXT("+ + +-+ +-+-+ +"),
-			TEXT("| | |   |   | |"),
-			TEXT("+ + + +-+ + + +"),
-			TEXT("| | | |   | | |"),
-			TEXT("+ + + +-+ + + +"),
-			TEXT("|   |     |   |"),
-			TEXT("+-+-+-+-+-+-+-+")
-		},
-		// Preset 2: Tight vertical switchbacks across the room
-		{
-			TEXT("+-+-+-+-+-+-+-+"),
-			TEXT("|     |   |   |"),
-			TEXT("+-+-+ + + + + +"),
-			TEXT("|   | | | | | |"),
-			TEXT("+ + + + + + +-+"),
-			TEXT("| | | | | |   |"),
-			TEXT("+ + +-+ + +-+ +"),
-			TEXT("| |     |     |"),
-			TEXT("+-+-+-+-+-+-+-+")
-		}
-	};
-
+	const TArray<TArray<FString>>& Presets = GetMazePresets();
 	const TArray<FString>& Grid = Presets[FMath::Clamp(Index, 0, Presets.Num() - 1)];
 
 	// 1. Optional outer perimeter walls (full 8x4 footprint)
@@ -410,6 +640,8 @@ UStaticMeshComponent* AYureiMaze::SpawnWallComponent(const TCHAR* BaseName, cons
 		Comp->SetStaticMesh(WallMesh);
 	}
 	Comp->RegisterComponent();
+
+	AttachUpperWallTiers(Comp);
 	return Comp;
 }
 

@@ -45,6 +45,7 @@ public:
 protected:
 	virtual void OnConstruction(const FTransform& Transform) override;
 	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
 public:
 	virtual void Tick(float DeltaTime) override;
@@ -54,11 +55,17 @@ public:
 	TObjectPtr<UStaticMesh> WallMesh = nullptr;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Assets")
+	TObjectPtr<UStaticMesh> RoofMesh = nullptr;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Assets")
 	TObjectPtr<USoundBase> TurnBellSound = nullptr;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Assets")
 	TSubclassOf<AActor> BellsPickupClass = nullptr;
-	
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Assets")
+	TSubclassOf<AActor> LampActorClass = nullptr;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Assets")
 	TObjectPtr<USoundBase> WallLowerSound = nullptr;
 
@@ -70,6 +77,18 @@ public:
 	// Spawns outer perimeter walls with openings at Entrance (West) and Exit (East)
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Layout")
 	bool bGeneratePerimeterWalls = true;
+
+	// Number of wall meshes stacked vertically (2 = double-height walls)
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Layout", meta = (ClampMin = "1", ClampMax = "4"))
+	int32 WallStackCount = 2;
+
+	// Spawns a roof resting on top of the stacked walls
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Layout")
+	bool bGenerateRoof = true;
+
+	// Extra overhang (cm) beyond the outer perimeter walls on all 4 sides
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Layout", meta = (ClampMin = "0.0"))
+	float RoofOverhang = 0.0f;
 
 	// If true, CellSize and WallHeight are derived directly from WallMesh bounds.
 	// If false, walls are scaled to match your manual CellSize and WallHeight.
@@ -99,6 +118,31 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Layout")
 	float BellsSpawnZOffset = 50.0f;
+
+	// --- Lamps ---
+	// Spawns BP_Lamp around the outside perimeter and flanking the entrance/exit
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Lamps")
+	bool bSpawnExteriorLamps = true;
+
+	// Spawns BP_Lamp tucked into interior corners to illuminate the roofed corridors
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Lamps")
+	bool bSpawnInteriorLamps = true;
+
+	// Distance (cm) outside the outer perimeter walls where exterior lamps stand
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Lamps", meta = (ClampMin = "20.0"))
+	float ExteriorLampOffset = 100.0f;
+
+	// Cell spacing along the North/South exterior walls (2 = every 2 cells)
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Lamps", meta = (ClampMin = "1", ClampMax = "4"))
+	int32 ExteriorLampCellSpacing = 2;
+
+	// Inset (cm) from cell walls for interior corner lamps so corridors stay unobstructed
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Lamps", meta = (ClampMin = "30.0"))
+	float InteriorLampCornerOffset = 65.0f;
+
+	// Controls interior lamp density (higher = fewer lamps)
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Lamps", meta = (ClampMin = "1", ClampMax = "6"))
+	int32 InteriorLampCellInterval = 3;
 
 	// --- Movement & Triggers ---
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "YureiMaze|Movement", meta = (ClampMin = "10.0"))
@@ -174,17 +218,25 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<AActor> SpawnedBellsActor = nullptr;
 
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<AActor>> SpawnedLampActors;
+
 	FMovingWallEntry NoReturnEntry;
 	FMovingWallEntry ExitBlockingEntry;
 
 	void ClearGeneratedMaze();
 	void ResolveWallDimensions();
+	void AttachUpperWallTiers(UStaticMeshComponent* BaseWallComp);
+	void SpawnRoof();
 	void SpawnBellsPickup();
+	void SpawnLamps(const TArray<FString>& AsciiGrid);
+	AActor* SpawnSingleLamp(const FVector& LocalLoc, float LocalYaw);
 	void BuildMazeFromPreset(int32 Index, bool bIsRuntime);
 	UStaticMeshComponent* SpawnWallComponent(const TCHAR* BaseName, const FVector& RelativeLoc, const FRotator& RelativeRot);
 	void BuildSolutionTurnsAndRevealWalls(const TArray<FString>& AsciiGrid, const FIntPoint& StartCell, const FIntPoint& GoalCell, bool bIsRuntime);
 	bool UpdateWallEntry(FMovingWallEntry& Entry, float DeltaTime);
-	float GetSunkZ() const { return RaisedZ - (WallHeight + SinkExtraDepth); }
+	float GetTotalWallHeight() const { return WallHeight * FMath::Max(1, WallStackCount); }
+	float GetSunkZ() const { return RaisedZ - (GetTotalWallHeight() + SinkExtraDepth); }
 
 	UFUNCTION()
 	void OnTurnTriggerOverlap(UPrimitiveComponent* OverlappedComp, AActor* OtherActor,
