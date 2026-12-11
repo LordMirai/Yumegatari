@@ -29,3 +29,6 @@ Thumbs.db
 
 .gemini/
 /Export/
+
+!Binaries/Win64/UnrealEditor-Yumegatari.dll
+!Binaries/Win64/UnrealEditor.modules
